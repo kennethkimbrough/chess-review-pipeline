@@ -1,9 +1,9 @@
 {
-  "reviews_total": 10217,
-  "cost_usd": 39.393662,
+  "reviews_total": 10218,
+  "cost_usd": 39.400747,
   "spend_by_month": {
     "2026-11": 39.375543,
-    "2026-12": 0.010798
+    "2026-12": 0.017883
   },
   "review_from_at": 1792345344365,
   "batch_from_at_blitz_2400": 1539969556114
