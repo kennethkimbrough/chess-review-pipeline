@@ -70,7 +70,7 @@ def main():
     if matched:
         print(f"Matched champion styles for {matched} games")
     store.save()
-    key = os.environ.get("OPENROUTER_API_KEY")
+    key = os.environ.get("ANTHROPIC_API_KEY")
     test_path = ROOT / "data" / "review_test.json"
     if config.get("run_review_test") and key and not test_path.exists():
         run_review_test(store, config, key, args, test_path)

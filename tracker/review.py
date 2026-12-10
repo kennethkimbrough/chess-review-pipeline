@@ -1,16 +1,18 @@
-"""Writes each game's review from the engine's findings, through OpenRouter."""
+"""Writes each game's review from the engine's findings, through the Claude API."""
 import json
 import re
 import threading
 import time
 
+import anthropic
 import chess
-import requests
 
 from . import motifs
 from .analyze import PIECE_VALUE, VERSION, win_percent
 
-URL = "https://openrouter.ai/api/v1/chat/completions"
+# Claude Opus 5.5 always thinks; effort sets how much. "off" maps to the lowest level.
+EFFORT = {"off": "low", "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "max"}
+FALLBACK_BETA = "server-side-fallback-2026-07-01"
 REVIEW_VERSION = 2
 SAN = r"(?:O-O(?:-O)?|[KQRBN][a-h1-8]?x?[a-h][1-8]|[a-h]x[a-h][1-8](?:=[QRBN])?|[a-h][1-8](?:=[QRBN])?)[+#]?"
 NUMBERED = re.compile(rf"(?<![\w.])(\d+)(\.{{1,3}})\s?({SAN})")
@@ -240,67 +242,64 @@ def parse_review(text, game):
     return review
 
 
-def request_review(game, config, key, session, model=None, reasoning=None):
+def make_client(key):
+    return anthropic.Anthropic(api_key=key, timeout=300, max_retries=3)
+
+
+def request_review(game, config, key, client, model=None, reasoning=None):
     """Returns (review or None, money spent, last error)."""
     prices = config["price_per_million"]
     model = model or config["model"]
     reasoning = config.get("reasoning", "off") if reasoning is None else reasoning
-    body = {
-        "model": model,
-        "max_tokens": config["review_max_tokens"],
-        "temperature": 0.4,
-        "response_format": {"type": "json_object"},
-        "usage": {"include": True},
-        "reasoning": {"enabled": False} if reasoning == "off" else {"effort": reasoning},
-        "messages": [
-            {"role": "system", "content": SYSTEM},
-            {"role": "user", "content": build_prompt(game)},
-        ],
-    }
+    messages = [{"role": "user", "content": build_prompt(game)}]
     last_error, spent = None, 0.0
     for attempt in range(4):
         if attempt:
             time.sleep(2 ** attempt)
         try:
-            response = session.post(
-                URL, json=body, timeout=180,
-                headers={"Authorization": f"Bearer {key}", "X-Title": "chess-review-pipeline"},
+            response = client.beta.messages.create(
+                model=model,
+                max_tokens=config["review_max_tokens"],
+                system=SYSTEM,
+                messages=messages,
+                thinking={"type": "adaptive"},
+                output_config={"effort": EFFORT.get(reasoning, "low")},
+                # If Claude declines for policy reasons, the API retries on its default fallback model.
+                betas=[FALLBACK_BETA],
+                fallbacks="default",
             )
-        except requests.RequestException as error:
+        except (anthropic.AuthenticationError, anthropic.PermissionDeniedError, anthropic.NotFoundError) as error:
+            raise StopReviews(f"Claude API returned {error.status_code}: {error.message[:200]}")
+        except anthropic.BadRequestError as error:
+            # Includes a too-low credit balance and settings the model doesn't accept.
+            raise StopReviews(f"Claude API rejected the request: {error.message[:300]}")
+        except (anthropic.RateLimitError, anthropic.InternalServerError, anthropic.APIConnectionError) as error:
             last_error = error
-            continue
-        if response.status_code in (401, 402, 403):
-            raise StopReviews(f"OpenRouter returned {response.status_code}: {response.text[:200]}")
-        if response.status_code == 400:
-            if "reasoning" in body:
-                body.pop("reasoning")
-                continue
-            raise StopReviews(f"OpenRouter rejected the request: {response.text[:300]}")
-        if response.status_code == 429 or response.status_code >= 500:
-            last_error = f"HTTP {response.status_code}"
             time.sleep(10)
             continue
-        response.raise_for_status()
-        payload = response.json()
-        if payload.get("error"):
-            last_error = payload["error"]
+        except anthropic.APIStatusError as error:
+            last_error = error
             continue
-        usage = payload.get("usage") or {}
-        cost = usage.get("cost")
-        if cost is None:
-            cost = (usage.get("prompt_tokens", 0) * prices["input"]
-                    + usage.get("completion_tokens", 0) * prices["output"]) / 1_000_000
+        usage = response.usage
+        cost = ((usage.input_tokens + (usage.cache_read_input_tokens or 0) * 0.1
+                 + (usage.cache_creation_input_tokens or 0) * 1.25) * prices["input"]
+                + usage.output_tokens * prices["output"]) / 1_000_000
         spent += cost
+        if response.stop_reason == "refusal":
+            last_error = "Claude declined to review this game"
+            break
+        content = "".join(block.text for block in response.content if block.type == "text")
         try:
-            content = payload["choices"][0]["message"]["content"]
             review = parse_review(content, game)
         except (ValueError, KeyError, TypeError, IndexError, AttributeError) as error:
             last_error = error
-            if isinstance(content if "content" in locals() else None, str):
-                body["messages"] = body["messages"][:2] + [
-                    {"role": "assistant", "content": content},
-                    {"role": "user", "content": f"That was rejected: {error}. Reply again with corrected JSON only."},
-                ]
+            if response.stop_reason == "max_tokens":
+                last_error = f"the reply hit review_max_tokens ({error})"
+            # Send the whole reply back, thinking included, and ask for a fix.
+            messages = messages + [
+                {"role": "assistant", "content": response.content},
+                {"role": "user", "content": f"That was rejected: {error}. Reply again with corrected JSON only."},
+            ]
             continue
         review.update(model=model, v=REVIEW_VERSION, cost=round(spent, 6), at=int(time.time() * 1000))
         return review, spent, None
@@ -390,12 +389,12 @@ def within_limits(store, config):
     return True, ""
 
 
-def review_pending(store, config, key, deadline, session=None):
+def review_pending(store, config, key, deadline, client=None):
     """Reviews in-scope games, newest first, within the spending limits."""
     if not key:
-        print("OPENROUTER_API_KEY is not set, so reviews were skipped.")
+        print("ANTHROPIC_API_KEY is not set, so reviews were skipped.")
         return 0
-    session = session or requests.Session()
+    client = client or make_client(key)
     pending = iter([g for g in in_scope(store, config)
                     if needs_review(g) and g.get("analysis", {}).get("version") == VERSION])
     lock = threading.Lock()
@@ -416,7 +415,7 @@ def review_pending(store, config, key, deadline, session=None):
             if game is None:
                 return
             try:
-                review, spent, error = request_review(game, config, key, session)
+                review, spent, error = request_review(game, config, key, client)
             except StopReviews as stopped:
                 print(f"Reviews stopped: {stopped}")
                 stop.set()
@@ -454,16 +453,16 @@ def pick_test_games(store, count):
     return picks[:count]
 
 
-def run_test(store, config, key, session=None):
+def run_test(store, config, key, client=None):
     """Reviews a few games at each setting and returns the results, leaving live reviews alone."""
-    session = session or requests.Session()
+    client = client or make_client(key)
     output = {"model": config["model"], "settings": config["test_settings"], "games": [], "stopped": None}
     for game in pick_test_games(store, config["test_games"]):
         entry = {"id": game["id"], "speed": game["speed"], "color": game["color"], "result": game["result"],
                  "opp": game["opp"], "opening": game.get("opening"), "acc": game["analysis"]["acc"], "reviews": {}}
         for setting in config["test_settings"]:
             try:
-                review, spent, error = request_review(game, config, key, session, reasoning=setting)
+                review, spent, error = request_review(game, config, key, client, reasoning=setting)
             except StopReviews as stopped:
                 output["stopped"] = str(stopped)
                 output["games"].append(entry)

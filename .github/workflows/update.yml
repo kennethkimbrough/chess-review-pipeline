@@ -44,7 +44,7 @@ jobs:
       - name: Fetch, analyse and review
         id: run
         env:
-          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           MINUTES: ${{ github.event_name == 'schedule' && '100' || github.event.inputs.minutes || '30' }}
         run: python -m tracker run --minutes "$MINUTES"
       - name: Save results

@@ -1,6 +1,9 @@
 import json
+from types import SimpleNamespace
 
+import anthropic
 import chess
+import httpx2
 import pytest
 
 from tracker.__main__ import should_continue
@@ -196,8 +199,36 @@ class FakeSession:
         return self.responses.pop(0)
 
 
+class FakeClient:
+    """Stands in for anthropic.Anthropic: replies are returned, or raised if they are exceptions."""
+
+    def __init__(self, replies):
+        self.replies, self.calls = list(replies), []
+        self.beta = SimpleNamespace(messages=SimpleNamespace(create=self.create))
+
+    def create(self, **kwargs):
+        self.calls.append(kwargs)
+        reply = self.replies.pop(0)
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+
+def claude_reply(text, cost=0.001, stop_reason="end_turn"):
+    # CONFIG prices output at $0.40 per million tokens, so this many output tokens costs `cost`.
+    usage = SimpleNamespace(input_tokens=0, output_tokens=round(cost / 0.4 * 1_000_000),
+                            cache_read_input_tokens=0, cache_creation_input_tokens=0)
+    content = [SimpleNamespace(type="thinking", thinking=""), SimpleNamespace(type="text", text=text)]
+    return SimpleNamespace(content=content, usage=usage, stop_reason=stop_reason)
+
+
+def api_error(cls, status, message="error"):
+    response = httpx2.Response(status, request=httpx2.Request("POST", "https://api.anthropic.com/v1/messages"))
+    return cls(message, response=response, body=None)
+
+
 def ok(cost=0.001):
-    return FakeResponse(200, {"choices": [{"message": {"content": good_reply()}}], "usage": {"cost": cost}})
+    return claude_reply(good_reply(), cost)
 
 
 CONFIG = {"model": "m", "review_max_tokens": 100, "price_per_million": {"input": 0.1, "output": 0.4},
@@ -219,12 +250,12 @@ def far():
 
 def test_reviews_cover_latest_games_then_every_new_game(tmp_path):
     store = make_store(tmp_path, 5)
-    assert review.review_pending(store, CONFIG, "k", far(), FakeSession([ok(), ok()])) == 2
+    assert review.review_pending(store, CONFIG, "k", far(), FakeClient([ok(), ok()])) == 2
     assert "review" in store.games["g4"] and "review" in store.games["g3"] and "review" not in store.games["g2"]
     newer = analysed_game()
     newer["id"], newer["at"] = "g9", RAW["createdAt"] + 100
     store.add(newer)
-    assert review.review_pending(store, CONFIG, "k", far(), FakeSession([ok()])) == 1
+    assert review.review_pending(store, CONFIG, "k", far(), FakeClient([ok()])) == 1
     assert "review" in store.games["g9"] and "review" not in store.games["g2"]
 
 
@@ -232,14 +263,14 @@ def test_chosen_speeds_are_reviewed_across_the_full_history(tmp_path):
     store = make_store(tmp_path, 3)
     store.games["g0"]["speed"] = "rapid"
     config = {**CONFIG, "review_latest": 1, "review_all_speeds": ["rapid"]}
-    assert review.review_pending(store, config, "k", far(), FakeSession([ok(), ok()])) == 2
+    assert review.review_pending(store, config, "k", far(), FakeClient([ok(), ok()])) == 2
     assert "review" in store.games["g0"] and "review" in store.games["g2"] and "review" not in store.games["g1"]
 
 
 def test_monthly_override_applies_only_to_its_month(tmp_path):
     store = make_store(tmp_path, 2)
     config = {**CONFIG, "review_latest": 2, "monthly_limit_usd": 0.5, "monthly_limit_overrides": {review.month_key(): 5.0}}
-    assert review.review_pending(store, config, "k", far(), FakeSession([ok(0.6), ok(0.6)])) == 2
+    assert review.review_pending(store, config, "k", far(), FakeClient([ok(0.6), ok(0.6)])) == 2
 
 
 def test_runs_continue_only_with_progress_and_remaining_work(tmp_path):
@@ -446,7 +477,7 @@ def test_full_history_stops_during_a_run_when_its_spending_point_passes(tmp_path
     store = make_store(tmp_path, 4)
     config = {**CONFIG, "review_latest": 1, "max_cost_usd": 9.0, "monthly_limit_usd": 9.0, "full_history_stop_at_usd": 1.0}
     review.in_scope(store, config)
-    done = review.review_pending(store, config, "k", far(), FakeSession([ok(0.6), ok(0.6), ok(0.6), ok(0.6)]))
+    done = review.review_pending(store, config, "k", far(), FakeClient([ok(0.6), ok(0.6), ok(0.6), ok(0.6)]))
     assert done == 2
     assert "review" not in store.games["g1"] and "review" not in store.games["g0"]
 
@@ -515,25 +546,25 @@ def test_recent_tags_cover_only_recent_serious_errors():
 def test_old_style_reviews_are_replaced(tmp_path):
     store = make_store(tmp_path, 1)
     store.games["g0"]["review"] = {"summary": "old"}
-    assert review.review_pending(store, CONFIG, "k", far(), FakeSession([ok()])) == 1
+    assert review.review_pending(store, CONFIG, "k", far(), FakeClient([ok()])) == 1
     assert store.games["g0"]["review"]["v"] == review.REVIEW_VERSION
 
 
 def test_reviews_pause_at_the_monthly_limit(tmp_path):
     store = make_store(tmp_path, 2)
-    session = FakeSession([ok(0.6), ok(0.6)])
+    session = FakeClient([ok(0.6), ok(0.6)])
     assert review.review_pending(store, {**CONFIG, "monthly_limit_usd": 0.5, "review_latest": 2}, "k", far(), session) == 1
     assert store.state["spend_by_month"][review.month_key()] == pytest.approx(0.6)
 
 
 def test_reviews_stop_at_the_total_limit(tmp_path):
     store = make_store(tmp_path, 3)
-    assert review.review_pending(store, {**CONFIG, "review_latest": 3, "max_cost_usd": 0.5}, "k", far(), FakeSession([ok(0.6)])) == 1
+    assert review.review_pending(store, {**CONFIG, "review_latest": 3, "max_cost_usd": 0.5}, "k", far(), FakeClient([ok(0.6)])) == 1
 
 
 def test_no_credits_stops_everything_and_saves_nothing_bad(tmp_path):
     store = make_store(tmp_path, 2)
-    session = FakeSession([FakeResponse(402, {"error": "no credits"})])
+    session = FakeClient([api_error(anthropic.BadRequestError, 400, "Your credit balance is too low")])
     assert review.review_pending(store, CONFIG, "k", far(), session) == 0
     assert len(session.calls) == 1
     assert not any("review" in g for g in store.games.values())
@@ -546,18 +577,33 @@ def test_missing_key_skips_reviews(tmp_path):
 def test_rejected_reply_is_sent_back_with_the_reason_and_cost_counted(tmp_path, monkeypatch):
     monkeypatch.setattr(review.time, "sleep", lambda s: None)
     store = make_store(tmp_path, 1)
-    bad = FakeResponse(200, {"choices": [{"message": {"content": good_reply(headline="Qh5 won.")}}], "usage": {"cost": 0.01}})
-    session = FakeSession([bad, ok(0.01)])
+    bad = claude_reply(good_reply(headline="Qh5 won."), 0.01)
+    session = FakeClient([bad, ok(0.01)])
     assert review.review_pending(store, CONFIG, "k", far(), session) == 1
     assert store.state["cost_usd"] == pytest.approx(0.02)
-    assert "rejected" in session.calls[1]["messages"][-1]["content"]
+    retry = session.calls[1]["messages"]
+    assert retry[1] == {"role": "assistant", "content": bad.content}
+    assert "rejected" in retry[-1]["content"]
 
 
-def test_unsupported_reasoning_setting_falls_back(tmp_path, monkeypatch):
-    monkeypatch.setattr(review.time, "sleep", lambda s: None)
+def test_requests_use_adaptive_thinking_effort_and_fallbacks(tmp_path):
     store = make_store(tmp_path, 1)
-    session = FakeSession([FakeResponse(400, {"error": "bad"}), ok()])
+    session = FakeClient([ok()])
     assert review.review_pending(store, CONFIG, "k", far(), session) == 1
+    call = session.calls[0]
+    assert call["thinking"] == {"type": "adaptive"} and call["output_config"] == {"effort": "low"}
+    assert call["fallbacks"] == "default" and call["betas"] == [review.FALLBACK_BETA]
+    assert "temperature" not in call and call["system"] == review.SYSTEM
+
+
+def test_overloaded_api_is_retried_and_refusals_are_not(tmp_path, monkeypatch):
+    monkeypatch.setattr(review.time, "sleep", lambda s: None)
+    store = make_store(tmp_path, 2)
+    session = FakeClient([api_error(anthropic.InternalServerError, 529), ok(),
+                          claude_reply("", 0.01, stop_reason="refusal")])
+    assert review.review_pending(store, CONFIG, "k", far(), session) == 1
+    assert len(session.calls) == 3
+    assert store.games["g0"]["review_failures"] == 1
 
 
 def test_game_accuracy_punishes_blunders_more_than_a_plain_average():
