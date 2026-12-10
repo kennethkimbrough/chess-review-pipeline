@@ -1,6 +1,6 @@
 "use strict";
 const C = { id: 0, at: 1, speed: 2, rated: 3, color: 4, rating: 5, diff: 6, opp: 7, oppRating: 8, result: 9, family: 10, acc: 11, blunders: 12, mistakes: 13, reviewed: 14, site: 15, bot: 16, sacrifices: 17, plies: 18, great: 19, comeback: 20, champion: 21, model: 22 };
-const MODEL_NAMES = { "google/gemini-3.7-flash": "Gemini 3.7 Flash", "Sonnet 5.5": "Claude Sonnet 5.5", "claude-opus-5-5": "Claude Opus 5.5" };
+const MODEL_NAMES = { "google/gemini-3.7-flash": "Gemini 3.7 Flash", "Sonnet 5.5": "Claude Sonnet 5.5", "claude-opus-5-5": "Claude Opus 5.5", "claude-fable-5-2": "Claude Fable 5.2" };
 const modelName = (id) => MODEL_NAMES[id] || id;
 const SITE_NAMES = { lichess: "Lichess", chesscom: "Chess.com" };
 const SPEEDS = ["bullet", "blitz", "rapid", "classical"];

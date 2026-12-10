@@ -10,7 +10,7 @@ import chess
 from . import motifs
 from .analyze import PIECE_VALUE, VERSION, win_percent
 
-# Claude Opus 5.5 always thinks; effort sets how much. "off" maps to the lowest level.
+# Current Claude models always think; effort sets how much. "off" maps to the lowest level.
 EFFORT = {"off": "low", "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "max"}
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
 REVIEW_VERSION = 2
